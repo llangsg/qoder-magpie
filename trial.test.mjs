@@ -33,7 +33,7 @@ test("does not claim when upstream eligibility is false", async () => {
     return new Response(JSON.stringify({ eligible: false }), { status: 200 })
   }
   const result = await _internal.proUpgrade({ openapi: "https://openapi.qoder.sh", web: "https://qoder.com" }, { access: "job-token" })
-  assert.deepEqual(result, { state: "inactive" })
+  assert.deepEqual(result, { state: "ineligible" })
   assert.equal(calls, 1)
 })
 

@@ -3343,7 +3343,7 @@ async function proUpgrade(site, cred) {
   }
   if ([403, 404, 410].includes(eligibility.status)) return { state: "inactive" }
   if (eligibility.status !== 200) return { state: "failed", message: `Pro upgrade eligibility: HTTP ${eligibility.status}` }
-  if (!eligibility.json?.eligible) return { state: "inactive" }
+  if (!eligibility.json?.eligible) return { state: "ineligible" }
   let claim
   try {
     claim = await openapi(site, PRO_CLAIM, { method: "POST", token, body: {}, headers: { "User-Agent": "Qoder", Origin: site.web, Referer: `${site.web}/` } })
@@ -4321,10 +4321,20 @@ const makePlugin = (site) => async ({ client }) => {
     let cred
     let pro = null
     const withPro = (result) => {
-      if (pro?.state !== "claimed") return result
-      const credit = Number(result.credit) || 0
-      const message = [result.message, `Pro upgrade claimed +${pro.credit} Credits`].filter(Boolean).join("; ")
-      return { ...result, outcome: "claimed", credit: credit + pro.credit, message }
+      if (!pro) return result
+      if (pro.state === "claimed") {
+        const credit = Number(result.credit) || 0
+        const message = [result.message, `Pro upgrade claimed +${pro.credit} Credits`].filter(Boolean).join("; ")
+        return { ...result, outcome: "claimed", credit: credit + pro.credit, message }
+      }
+      if (result.outcome !== "ineligible") return result
+      const message = {
+        already: "Pro upgrade already claimed",
+        ineligible: "Pro upgrade: account is not eligible",
+        inactive: "Pro upgrade: eligibility endpoint unavailable",
+        failed: `Pro upgrade failed: ${pro.message}`,
+      }[pro.state]
+      return message ? { ...result, message: [result.message, message].filter(Boolean).join("; ") } : result
     }
     try {
       if ((await getAuth())?.lingma) return { outcome: "inactive", message: "a Lingma 1.0 dedicated domain has no daily credits" }

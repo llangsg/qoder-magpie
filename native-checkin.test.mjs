@@ -286,6 +286,14 @@ const usage = (userType) => json({ displayMode: "qoder", qoderUsage: { userType,
 const withPlan = (plan, list) => (u) => (u.pathname === USAGE ? (typeof plan === "string" ? usage(plan) : plan()) : list(u))
 const nothing = () => json({ campaigns: [] })
 
+test("an eligible Pro reward is claimed even when daily check-in is blocked for a free account", async () => {
+  const p = await checkin(QoderAuthPlugin, withPlan("personal_standard", nothing), "https://openapi.qoder.sh", true)
+  expect(p.out.outcome).toBe("claimed")
+  expect(p.out.credit).toBe(1800)
+  expect(p.out.message).toContain("free plan")
+  expect(p.out.message).toContain("Pro upgrade claimed +1800 Credits")
+})
+
 test("a free account offered nothing is ineligible for the day, saying free accounts get no daily credits", async () => {
   for (const [make, origin, page] of [
     [QoderAuthPlugin, "https://openapi.qoder.sh", "https://docs.qoder.com/events/100credits"],
@@ -296,6 +304,7 @@ test("a free account offered nothing is ineligible for the day, saying free acco
     expect(p.out.message).toContain("free plan")
     expect(p.out.message).toContain("since 2026-11-19")
     expect(p.out.message).toContain(page)
+    expect(p.out.message).toContain("Pro upgrade: account is not eligible")
     expect(p.out.message).not.toContain("decides per device")
     expect(p.seen.map((x) => x.path)).toEqual(["/sash/api/v1/me/campaigns", USAGE])
   }
