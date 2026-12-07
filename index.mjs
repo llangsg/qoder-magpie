@@ -57,6 +57,9 @@ import { domainToASCII } from "node:url"
 
 const CHAT_PATH = "/algo/api/v2/service/pro/sse/agent_chat_generation?FetchKeys=llm_model_result&AgentId=agent_common&Encode=1"
 const MODELS_PATH = "/algo/api/v2/model/list?Encode=1"
+const PRO_ELIGIBILITY = "/sash/api/v1/me/pro-upgrade/eligibility"
+const PRO_CLAIM = "/sash/api/v1/me/pro-upgrade/claim"
+const PRO_REWARD = 1800
 // The build the envelope claims. It has to be the one Qoder's desktop app
 // talks through — the worker runtime bundled in the app — because the
 // envelope also says Cosy-ClientType: 10 (desktop) and carries that app's
@@ -295,12 +298,12 @@ function decodeBody(wire) {
 
 const b64url = (buf) => buf.toString("base64url")
 
-async function openapi(site, path, { method = "GET", token, body, query } = {}) {
+async function openapi(site, path, { method = "GET", token, body, query, headers: extraHeaders } = {}) {
   const url = new URL(site.openapi + path)
   for (const [k, v] of Object.entries(query ?? {})) url.searchParams.set(k, v)
   // a site whose own client names itself on these calls (QwenWork) sends
   // the same names
-  const headers = { Accept: "application/json", ...(site.clientHeaders?.() ?? {}) }
+  const headers = { Accept: "application/json", ...(site.clientHeaders?.() ?? {}), ...(extraHeaders ?? {}) }
   if (body) headers["Content-Type"] = "application/json"
   if (token) headers.Authorization = `Bearer ${token}`
   const res = await fetch(url, { method, headers, body: body ? JSON.stringify(body) : undefined, signal: AbortSignal.timeout(20_000) })
@@ -3329,6 +3332,33 @@ async function campaignCall(url, method, body, deviceToken, machine, signal) {
   })
 }
 
+async function proUpgrade(site, cred) {
+  const token = cred?.access
+  if (!token) return { state: "failed", message: "Pro upgrade: missing account token" }
+  let eligibility
+  try {
+    eligibility = await openapi(site, PRO_ELIGIBILITY, { token, headers: { "User-Agent": "Qoder", Origin: site.web, Referer: `${site.web}/` } })
+  } catch (e) {
+    return { state: "failed", message: `Pro upgrade eligibility: ${e?.message ?? e}` }
+  }
+  if ([403, 404, 410].includes(eligibility.status)) return { state: "inactive" }
+  if (eligibility.status !== 200) return { state: "failed", message: `Pro upgrade eligibility: HTTP ${eligibility.status}` }
+  if (!eligibility.json?.eligible) return { state: "inactive" }
+  let claim
+  try {
+    claim = await openapi(site, PRO_CLAIM, { method: "POST", token, body: {}, headers: { "User-Agent": "Qoder", Origin: site.web, Referer: `${site.web}/` } })
+  } catch (e) {
+    return { state: "failed", message: `Pro upgrade claim: ${e?.message ?? e}` }
+  }
+  const result = claim.json ?? {}
+  const message = String(result.message ?? result.error ?? claim.text ?? "")
+  if (claim.status === 409 || /ALREADY_CLAIMED|ALREADY/i.test(message)) return { state: "already" }
+  if (claim.status !== 200) return { state: "failed", message: `Pro upgrade claim: HTTP ${claim.status}` }
+  if (result.success === false || result.data?.success === false) return { state: "failed", message: `Pro upgrade claim: ${message || "upstream rejected claim"}` }
+  const amount = Number(result.amount ?? result.data?.amount)
+  return { state: "claimed", credit: Number.isFinite(amount) && amount > 0 ? amount : PRO_REWARD }
+}
+
 // deviceRefreshBody is what the device token's refresh is asked with. A
 // site with a refresh target (QwenWork) asks as its client does
 // (refreshDeviceToken): a biz account for its own team, any other for
@@ -4289,14 +4319,23 @@ const makePlugin = (site) => async ({ client }) => {
   // is inactive, never an error that magpie would retry all day.
   const checkin = async (getAuth) => {
     let cred
+    let pro = null
+    const withPro = (result) => {
+      if (pro?.state !== "claimed") return result
+      const credit = Number(result.credit) || 0
+      const message = [result.message, `Pro upgrade claimed +${pro.credit} Credits`].filter(Boolean).join("; ")
+      return { ...result, outcome: "claimed", credit: credit + pro.credit, message }
+    }
     try {
       if ((await getAuth())?.lingma) return { outcome: "inactive", message: "a Lingma 1.0 dedicated domain has no daily credits" }
       cred = await fresh(getAuth)
     } catch (e) {
-      return { outcome: "failed", message: e?.message ?? String(e), ...(e?.expired ? { signIn: "expired" } : {}) }
+      return withPro({ outcome: "failed", message: e?.message ?? String(e), ...(e?.expired ? { signIn: "expired" } : {}) })
     }
-    const base = campaignTarget(site, siteOf(site, cred), site.openapi + CAMPAIGNS)
-    if (!base) return { outcome: "inactive", message: "no campaigns page for this account" }
+    const accountSite = siteOf(site, cred)
+    pro = await proUpgrade(accountSite, cred)
+    const base = campaignTarget(site, accountSite, site.openapi + CAMPAIGNS)
+    if (!base) return withPro({ outcome: "inactive", message: "no campaigns page for this account" })
     try {
       const { machine, unread } = await campaignIdentity(cred.uid)
       // A PAT account has no device token: the campaigns pages take the job
@@ -4323,9 +4362,9 @@ const makePlugin = (site) => async ({ client }) => {
         listRaw = await listRes.text()
         list = JSON.parse(listRaw) ?? {}
       } catch {
-        return { outcome: "failed", message: `campaigns: unreadable reply ${listRaw.trim().slice(0, 120) || "(empty)"}` }
+        return withPro({ outcome: "failed", message: `campaigns: unreadable reply ${listRaw.trim().slice(0, 120) || "(empty)"}` })
       }
-      if (listRes.status !== 200) return { outcome: "failed", message: `campaigns: HTTP ${listRes.status}` }
+      if (listRes.status !== 200) return withPro({ outcome: "failed", message: `campaigns: HTTP ${listRes.status}` })
       const now = Date.now()
       const active = (c) => (at(c.startAt) ?? -Infinity) <= now && now < (at(c.endAt) ?? Infinity)
       const campaigns = (Array.isArray(list.campaigns) ? list.campaigns : []).filter((x) => x?.actionType === "CLAIM_BENEFIT")
@@ -4334,7 +4373,7 @@ const makePlugin = (site) => async ({ client }) => {
         const done = campaigns.find((x) => x.claimStatus === "CLAIMED" && active(x))
         if (done) {
           const amount = Number(done.benefit?.amount)
-          return { outcome: "done", ...(Number.isFinite(amount) && amount > 0 ? { credit: amount } : {}), ...askAgain(nextOpens(done)) }
+          return withPro({ outcome: "done", ...(Number.isFinite(amount) && amount > 0 ? { credit: amount } : {}), ...askAgain(nextOpens(done)) })
         }
         // the next day's credits open at a time the list says: ask then,
         // not half an hour later. A free account is listed the campaign and
@@ -4346,8 +4385,8 @@ const makePlugin = (site) => async ({ client }) => {
         if (campaigns.length) {
           const next = Math.min(...campaigns.flatMap((c) => [at(c.startAt), nextOpens(c)]).filter((t) => t > now))
           const notYet = { outcome: "failed", message: "campaigns: today's credits aren't offered yet", ...askAgain(next) }
-          if (campaigns.some((c) => at(c.startAt) > now)) return notYet
-          return (await onFreePlan(getAuth, cred)) ? { outcome: "ineligible", message: freeNoCredits(site) } : notYet
+          if (campaigns.some((c) => at(c.startAt) > now)) return withPro(notYet)
+          return withPro((await onFreePlan(getAuth, cred)) ? { outcome: "ineligible", message: freeNoCredits(site) } : notYet)
         }
         // Asked without Qoder CN's identity and offered nothing: what an
         // international list says to a request without one, so say why
@@ -4355,14 +4394,14 @@ const makePlugin = (site) => async ({ client }) => {
         // A free account gets none on any device since 2026-11-19
         // (plugins#1926), so that is said instead, and when the helper
         // couldn't be read too: no identity would bring them.
-        if (unread instanceof RuntimeMissing) return unclaimed(getAuth, cred, "ineligible", unread.message)
-        if (unread) return unclaimed(getAuth, cred, "failed", unread.message)
+        if (unread instanceof RuntimeMissing) return withPro(await unclaimed(getAuth, cred, "ineligible", unread.message))
+        if (unread) return withPro(await unclaimed(getAuth, cred, "failed", unread.message))
         // Asked with this machine's own identity and still offered nothing:
         // Qoder decides per device (plugins#304, a Linux CLI identity was
         // offered none while the same account's desktop identity was), so
         // say that much, and where the credits can still be claimed, unless
         // the account is free.
-        return unclaimed(getAuth, cred, "inactive", noCampaign(site.name))
+        return withPro(await unclaimed(getAuth, cred, "inactive", noCampaign(site.name)))
       }
       const claimRes = await call(base.replace(/\/$/, "") + "/" + encodeURIComponent(campaign.campaignId) + "/claim", "POST", "{}")
       let claim = {}
@@ -4371,21 +4410,21 @@ const makePlugin = (site) => async ({ client }) => {
         claimRaw = await claimRes.text()
         claim = JSON.parse(claimRaw) ?? {}
       } catch {
-        return { outcome: "failed", message: `claim: unreadable reply ${claimRaw.trim().slice(0, 120) || "(empty)"}` }
+        return withPro({ outcome: "failed", message: `claim: unreadable reply ${claimRaw.trim().slice(0, 120) || "(empty)"}` })
       }
       const said = claim?.status ?? claim?.data?.status
-      if (claimRes.status !== 200) return { outcome: "failed", message: `claim: HTTP ${claimRes.status}` }
+      if (claimRes.status !== 200) return withPro({ outcome: "failed", message: `claim: HTTP ${claimRes.status}` })
       if (said === "CLAIMED") {
         const amount = Number(claim?.benefit?.amount ?? claim?.data?.benefit?.amount ?? campaign.benefit?.amount)
-        return { outcome: "claimed", ...(Number.isFinite(amount) && amount > 0 ? { credit: amount } : {}), ...askAgain(nextOpens(campaign)) }
+        return withPro({ outcome: "claimed", ...(Number.isFinite(amount) && amount > 0 ? { credit: amount } : {}), ...askAgain(nextOpens(campaign)) })
       }
-      return { outcome: "failed", message: `claim: ${said || "unknown answer"}` }
+      return withPro({ outcome: "failed", message: `claim: ${said || "unknown answer"}` })
     } catch (e) {
       // no Qoder on this machine: an answer for the day, not a failure
       // magpie would ask again every 30 minutes (plugins#304); on a free
       // account, installing Qoder wouldn't bring them either (plugins#1926)
-      if (e instanceof RuntimeMissing) return unclaimed(getAuth, cred, "ineligible", e.message)
-      return { outcome: "failed", message: e?.message ?? String(e), ...(e?.expired ? { signIn: "expired" } : {}) }
+      if (e instanceof RuntimeMissing) return withPro(await unclaimed(getAuth, cred, "ineligible", e.message))
+      return withPro({ outcome: "failed", message: e?.message ?? String(e), ...(e?.expired ? { signIn: "expired" } : {}) })
     }
   }
 
@@ -4993,4 +5032,4 @@ export async function QwenWorkEnterpriseAuthPlugin({ client }) {
 export const protocol = { makePlugin, deviceSignIn, openapi, siteOf }
 
 // for tests
-export const _internal = { settleMs: SETTLE_MS, spentOf, OUTPUT_CAPS, LEARNED_CAPS, outputCap, fetchListing, accountIdentity, deviceRefreshBody, qwenworkClientHeaders, freeView, maskPhone, phoneLabelOf, realEmailOf, orgOf, teamOf, cardNameOf, chatHeaders, machineOS, machineHostname, cosyHeaders, typedUnions, Splitter, campaignRuntime, RUNTIMES, campaignPage, campaignTarget, vpcInstance, vpcSite, dedicatedOrigin, dedicatedHost, dedicatedSite, lingmaRoots, lingmaDecode, lingmaSite, lingmaHeaders, LINGMA_MODELS, parseUsage, packageTitle, gfmt, when, failure, modelInfo, qoderBody, formatted, formatLine, formatAnswer, FORMAT_TOOL, answer, asAgentSDK, harnessComma, neutralKimi, nameAlone, qoderMessages, kimiModel, cacheMarked, sessionOf, namedSession, taskOf, TASKS, TASK_MAX, TASK_IDLE, SESSION, SITES, decodeBody, events, QUEUE, queueState, queueReady }
+export const _internal = { settleMs: SETTLE_MS, spentOf, OUTPUT_CAPS, LEARNED_CAPS, outputCap, fetchListing, accountIdentity, deviceRefreshBody, qwenworkClientHeaders, freeView, maskPhone, phoneLabelOf, realEmailOf, orgOf, teamOf, cardNameOf, chatHeaders, machineOS, machineHostname, cosyHeaders, typedUnions, Splitter, campaignRuntime, RUNTIMES, campaignPage, campaignTarget, proUpgrade, PRO_REWARD, vpcInstance, vpcSite, dedicatedOrigin, dedicatedHost, dedicatedSite, lingmaRoots, lingmaDecode, lingmaSite, lingmaHeaders, LINGMA_MODELS, parseUsage, packageTitle, gfmt, when, failure, modelInfo, qoderBody, formatted, formatLine, formatAnswer, FORMAT_TOOL, answer, asAgentSDK, harnessComma, neutralKimi, nameAlone, qoderMessages, kimiModel, cacheMarked, sessionOf, namedSession, taskOf, TASKS, TASK_MAX, TASK_IDLE, SESSION, SITES, decodeBody, events, QUEUE, queueState, queueReady }

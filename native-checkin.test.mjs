@@ -51,11 +51,13 @@ const account = () => ({
 const json = (v, status = 200) => new Response(JSON.stringify(v), { status })
 const LIST = { campaigns: [{ campaignId: "c1", actionType: "CLAIM_BENEFIT", claimStatus: "CLAIMABLE", benefit: { amount: 100 } }] }
 
-async function checkin(make, serve, origin = "https://openapi.qoder.sh") {
+async function checkin(make, serve, origin = "https://openapi.qoder.sh", proEligible = false) {
   let auth = account()
   const seen = []
   globalThis.fetch = async (url, init = {}) => {
     const u = new URL(String(url))
+    if (u.pathname.endsWith("/pro-upgrade/eligibility")) return json({ eligible: proEligible })
+    if (u.pathname.endsWith("/pro-upgrade/claim")) return json({ success: true })
     seen.push({ path: u.pathname, method: init.method ?? "GET", auth: init.headers.Authorization, body: init.body })
     return serve(u, init)
   }
@@ -72,6 +74,12 @@ test("a claimable campaign is claimed with the native identity", async () => {
   expect(p.out).toEqual({ outcome: "claimed", credit: 100 })
   expect(p.seen.map((x) => x.path)).toEqual(["/sash/api/v1/me/campaigns", "/sash/api/v1/me/campaigns/c1/claim"])
   expect(reads).toHaveLength(1)
+})
+
+test("a Pro upgrade reward is claimed alongside the daily campaign", async () => {
+  const p = await checkin(QoderAuthPlugin, (u) => u.pathname.endsWith("/claim") ? json({ status: "CLAIMED" }) : json(LIST), "https://openapi.qoder.sh", true)
+  expect(p.out).toEqual({ outcome: "claimed", credit: 1900, message: "Pro upgrade claimed +1800 Credits" })
+  expect(p.seen.map((x) => x.path)).toEqual(["/sash/api/v1/me/campaigns", "/sash/api/v1/me/campaigns/c1/claim"])
 })
 
 test("an already-claimed campaign is done without another claim", async () => {
@@ -238,6 +246,8 @@ test("a PAT account's daily check-in claims on its job token, with no device tok
     const seen = []
     globalThis.fetch = async (url, init = {}) => {
       const u = new URL(String(url))
+      if (u.pathname.endsWith("/pro-upgrade/eligibility")) return json({ eligible: false })
+      if (u.pathname.endsWith("/pro-upgrade/claim")) return json({ success: true })
       seen.push({ origin: u.origin, path: u.pathname, auth: init.headers.Authorization })
       if (init.headers.Authorization !== "Bearer jt") return new Response("", { status: 401 })
       return u.pathname.endsWith("/claim") ? json({ status: "CLAIMED" }) : json(LIST)
@@ -253,7 +263,12 @@ test("a PAT account's daily check-in claims on its job token, with no device tok
 test("a PAT account's refused check-in is failed, not rotated", async () => {
   let auth = { ...account(), patAuth: true, pat: "pt-x", deviceToken: "", deviceRefresh: "" }
   const seen = []
-  globalThis.fetch = async (url) => (seen.push(new URL(String(url)).pathname), json({}, 403))
+  globalThis.fetch = async (url) => {
+    const path = new URL(String(url)).pathname
+    if (path.endsWith("/pro-upgrade/eligibility")) return json({ eligible: false })
+    seen.push(path)
+    return json({}, 403)
+  }
   const hooks = await QoderCNAuthPlugin({ client: { auth: { set: async ({ body }) => (auth = body) } } })
   const out = await hooks.auth.checkin(async () => auth)
   expect(out).toEqual({ outcome: "failed", message: "campaigns: HTTP 403" })

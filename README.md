@@ -790,3 +790,7 @@ elsewhere and is not changed.
 The protocol (endpoints, COSY envelope, body codec and device flow) comes
 from [CLIProxyAPI](https://github.com/ufec/CLIProxyAPI)'s Qoder support, by
 way of magpie. Its MIT license is in `LICENSE-CLIProxyAPI`.
+
+## Pro upgrade reward
+
+When the daily check-in hook runs, the plugin also checks Qoder's Pro-upgrade eligibility endpoint. If the account is eligible, it claims the one-time upgrade reward and includes the confirmed reward in the check-in result. The upstream eligibility response is authoritative; ineligible, unavailable, and already-claimed accounts are not claimed again. The current fallback reward amount is 1,800 Credits when the claim response does not include an amount.
